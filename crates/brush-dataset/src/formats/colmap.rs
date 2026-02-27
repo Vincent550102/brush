@@ -8,7 +8,7 @@ use super::{DatasetLoadResult, FormatError};
 use crate::{
     Dataset,
     config::LoadDataseConfig,
-    formats::find_mask_path,
+    formats::MaskIndex,
     scene::{LoadImage, SceneView},
 };
 use brush_render::{
@@ -20,16 +20,6 @@ use brush_vfs::BrushVfs;
 use itertools::Itertools;
 use tokio_with_wasm::alias as tokio_wasm;
 
-fn find_img<'a>(vfs: &'a BrushVfs, name: &str) -> Option<&'a Path> {
-    // Colmap only specifies an image name, not a full path. We brute force
-    // search for the image in the archive.
-    //
-    // Make sure this path doesn't start with a '/' as the files_ending_in expects
-    // things in that format (like a "filename with slashes").
-    vfs.files_ending_in(name)
-        .filter(|p| !p.iter().any(|f| f == "masks")) // Skip anything that is a mask.
-        .min()
-}
 
 pub(crate) async fn load_dataset(
     vfs: Arc<BrushVfs>,
@@ -77,6 +67,31 @@ async fn load_dataset_inner(
         let mut img_info_list = img_infos.into_iter().collect::<Vec<_>>();
         img_info_list.sort_by(|img_a, img_b| img_a.name.cmp(&img_b.name));
 
+        // Build image file index for O(1) lookups, replacing the O(n) per-image
+        // find_img scan. Total cost: O(n) once instead of O(n²).
+        let img_index: HashMap<String, Vec<PathBuf>> = {
+            let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path in vfs.iter_files() {
+                if path.iter().any(|f| f == "masks") {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    index
+                        .entry(name.to_lowercase())
+                        .or_default()
+                        .push(path.to_path_buf());
+                }
+            }
+            // Sort for deterministic results (original find_img used .min()).
+            for paths in index.values_mut() {
+                paths.sort();
+            }
+            index
+        };
+
+        // Pre-build mask index for O(1) mask lookups.
+        let mask_index = MaskIndex::build(&vfs);
+
         log::info!("Loading {} images for colmap dataset", img_info_list.len());
 
         let mut views = Vec::new();
@@ -104,12 +119,33 @@ async fn load_dataset_inner(
             let center = cam_data.principal_point();
             let center_uv = center / glam::vec2(cam_data.width as f32, cam_data.height as f32);
 
-            let Some(path) = find_img(&vfs, &img_info.name) else {
+            // Look up image by name using pre-built index.
+            let lookup_name = img_info
+                .name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&img_info.name);
+            let find_path = img_index.get(&lookup_name.to_lowercase()).and_then(|paths| {
+                if img_info.name.contains('/') || img_info.name.contains('\\') {
+                    // Name includes path components - filter by suffix match.
+                    let suffix = img_info.name.to_lowercase().replace('\\', "/");
+                    paths.iter().find(|p| {
+                        let p_lower = p.to_string_lossy().to_lowercase().replace('\\', "/");
+                        p_lower.ends_with(&suffix)
+                    })
+                } else {
+                    // Simple filename - take first (sorted, deterministic).
+                    paths.first()
+                }
+            });
+
+            let Some(path) = find_path else {
                 warnings.push(format!("Skipped '{}': image file not found", img_info.name));
                 continue;
             };
+            let path: &Path = path.as_path();
 
-            let mask_path = find_mask_path(&vfs, path);
+            let mask_path = mask_index.find(path);
 
             // Convert w2c to c2w.
             let world_to_cam =

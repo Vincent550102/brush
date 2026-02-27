@@ -1,4 +1,4 @@
-use super::find_mask_path;
+use super::MaskIndex;
 use super::{DatasetLoadResult, FormatError};
 use crate::{
     Dataset,
@@ -106,6 +106,8 @@ async fn read_transforms_file(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<SceneView>, FormatError> {
     let mut results = vec![];
+    // Pre-build mask index for O(1) mask lookups.
+    let mask_index = MaskIndex::build(&vfs);
     for frame in scene
         .frames
         .iter()
@@ -140,7 +142,7 @@ async fn read_transforms_file(
         if path.extension().is_none() {
             path = path.with_extension("png");
         }
-        let mask_path = find_mask_path(&vfs, &path).map(|p| p.to_path_buf());
+        let mask_path = mask_index.find(&path).map(|p| p.to_path_buf());
         let image = LoadImage::new(
             vfs.clone(),
             path,

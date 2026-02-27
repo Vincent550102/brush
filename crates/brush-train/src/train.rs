@@ -337,15 +337,14 @@ impl SplatTrainer {
 
         // Replace dead gaussians.
         if pruned_count > 0 {
-            // Sample weighted by opacity from splat visible during optimization.
-            let resampled_weights = splats.opacities() * refiner.vis_mask().float();
-            let resampled_weights = resampled_weights
-                .into_data_async()
-                .await
-                .expect("Failed to get weights")
-                .into_vec::<f32>()
-                .expect("Failed to read weights");
-            let resampled_inds = multinomial_sample(&resampled_weights, pruned_count);
+            // Sample weighted by opacity from visible splats.
+            // Filter on GPU first to reduce GPU→CPU transfer from O(n_splats) to O(n_visible).
+            let resampled_inds = gpu_filtered_multinomial_sample(
+                splats.opacities(),
+                refiner.vis_mask(),
+                pruned_count,
+            )
+            .await;
             split_inds.extend(resampled_inds);
         }
 
@@ -370,15 +369,14 @@ impl SplatTrainer {
             let grow_count = sample_high_grad.min(self.config.max_splats - cur_splats);
 
             // If still growing, sample from indices which are over the threshold.
+            // Filter on GPU first to reduce GPU→CPU transfer from O(n_splats) to O(n_above_threshold).
             if grow_count > 0 {
-                let weights = above_threshold.float() * refiner.refine_weight_norm;
-                let weights = weights
-                    .into_data_async()
-                    .await
-                    .expect("Failed to get weights")
-                    .into_vec::<f32>()
-                    .expect("Failed to read weights");
-                let growth_inds = multinomial_sample(&weights, grow_count);
+                let growth_inds = gpu_filtered_multinomial_sample(
+                    refiner.refine_weight_norm,
+                    above_threshold,
+                    grow_count,
+                )
+                .await;
                 split_inds.extend(growth_inds);
             }
         }
@@ -609,4 +607,61 @@ fn scale_down_largest_dim<B: Backend>(scales: Tensor<B, 2>, factor: f32) -> Tens
     let max_mask = scales.clone().equal(scales.clone().max_dim(1));
     let scale = Tensor::ones_like(&scales).mask_fill(max_mask, factor);
     scales.mul(scale)
+}
+
+
+/// Optimized multinomial sampling that filters weights on GPU before downloading to CPU.
+///
+/// Instead of downloading the full weight vector (potentially 10M+ floats = 40MB) to CPU,
+/// this function:
+/// 1. Uses the provided mask to find non-zero indices on GPU (argwhere)
+/// 2. Selects only the non-zero weights on GPU
+/// 3. Downloads the filtered (much smaller) weight vector and index mapping
+/// 4. Samples on CPU from the filtered weights
+/// 5. Maps local indices back to global indices
+///
+/// Returns global indices (into the original weight tensor).
+async fn gpu_filtered_multinomial_sample(
+    weights: Tensor<MainBackend, 1>,
+    nonzero_mask: Tensor<MainBackend, 1, Bool>,
+    n: u32,
+) -> Vec<i32> {
+    if n == 0 {
+        return vec![];
+    }
+
+    // Get indices of non-zero (masked-in) elements on GPU.
+    let candidate_inds = nonzero_mask.argwhere_async().await;
+    if candidate_inds.dims()[0] == 0 {
+        return vec![];
+    }
+    let candidate_inds = candidate_inds.squeeze_dim(1);
+
+    // Select only the non-zero weights on GPU (much smaller than full tensor).
+    let filtered_weights = weights.select(0, candidate_inds.clone());
+
+    // Download filtered weights and candidate indices to CPU.
+    // Total transfer: O(n_candidates) instead of O(n_splats).
+    let filtered_weights_cpu = filtered_weights
+        .into_data_async()
+        .await
+        .expect("Failed to get filtered weights")
+        .into_vec::<f32>()
+        .expect("Failed to read filtered weights");
+
+    let candidate_inds_cpu = candidate_inds
+        .into_data_async()
+        .await
+        .expect("Failed to get candidate indices")
+        .into_vec::<i32>()
+        .expect("Failed to read candidate indices");
+
+    // Sample from the filtered (smaller) weight vector on CPU.
+    let local_inds = multinomial_sample(&filtered_weights_cpu, n);
+
+    // Map local indices back to global indices.
+    local_inds
+        .into_iter()
+        .map(|local_idx| candidate_inds_cpu[local_idx as usize])
+        .collect()
 }
